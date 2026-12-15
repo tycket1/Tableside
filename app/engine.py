@@ -13,6 +13,7 @@ import os
 import re
 import tarfile
 import tempfile
+import time
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,14 +23,17 @@ import sys
 import numpy as np
 
 RES = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
-APP_NAME = "Tableside"
-APP_ID = "Tableside.MeetingNotes"
-APP_DATA = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / ".local" / "share")) / APP_NAME
+APP_NAME = "Tableside Video"         # installs next to the audio-only Tableside, so nothing is shared...
+APP_ID = "Tableside.MeetingNotes.Video"
+_LOCAL = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / ".local" / "share"))
+APP_DATA = _LOCAL / APP_NAME
+AUDIO_APP_DATA = _LOCAL / "Tableside"
 NOTES_ROOT = Path.home() / "Documents" / APP_NAME
-MODEL_DIR = APP_DATA / "models"
+MODEL_DIR = AUDIO_APP_DATA / "models"   # ...except the speech models (big downloads, same files)
 VOICES_FILE = APP_DATA / "voices.json"
 SETTINGS_FILE = APP_DATA / "settings.json"
 MEETING_FILE = "meeting.json"
+VIDEO_FILE = "meeting video.mp4"
 
 SR = 16000
 ME = "me"            # key for the user's own microphone track
@@ -93,9 +97,22 @@ def safe_name(text: str) -> str:
     return text[:80] or "Meeting"
 
 
+def _retry(action, seconds: float = 3.0):
+    """Windows refuses to replace a file while another process is reading it (the window and the
+    background worker both use meeting.json), so try again for a moment."""
+    deadline = time.monotonic() + seconds
+    while True:
+        try:
+            return action()
+        except PermissionError:
+            if time.monotonic() > deadline:
+                raise
+            time.sleep(0.03)
+
+
 def load_json(path: Path, default):
     try:
-        return json.loads(Path(path).read_text(encoding="utf-8"))
+        return json.loads(_retry(lambda: Path(path).read_text(encoding="utf-8")))
     except Exception:
         return default
 
@@ -105,7 +122,7 @@ def save_json(path: Path, data) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(json.dumps(data, indent=1), encoding="utf-8")
-    os.replace(tmp, path)
+    _retry(lambda: os.replace(tmp, path))
 
 
 def unit(v) -> np.ndarray:
@@ -314,6 +331,9 @@ def trim_meeting(meeting: dict, start: float, end: float, auto: bool = False) ->
             pass
     for p in tracks:
         _crop_wav(p, start, end)
+    # the part of the full recording that's left, after any number of trims; the video is cut to this
+    offset = (meeting.get("kept") or [0.0])[0]
+    meeting["kept"] = [round(offset + start, 3), round(offset + end, 3)]
     if "segments" in meeting:
         segs = []
         for s, e, k, t in meeting["segments"]:
@@ -335,6 +355,9 @@ def undo_trim(meeting: dict) -> dict:
     backup = Path(meeting["folder"]) / ORIGINAL_DIR
     if "untrimmed" not in meeting or not backup.exists():
         return meeting
+    if (backup / VIDEO_FILE).exists():      # first, because it fails if a player has the video open
+        os.replace(backup / VIDEO_FILE, Path(meeting["folder"]) / VIDEO_FILE)
+        meeting["video"]["cut"] = None
     for p in recorded_tracks(meeting):
         if (backup / p.name).exists():
             shutil.copy2(backup / p.name, p)
@@ -344,7 +367,7 @@ def undo_trim(meeting: dict) -> dict:
         meeting["segments"] = u["segments"]
     else:
         meeting.pop("segments", None)
-    for k in ("trimmed", "auto_trimmed", "auto_trim_seen"):
+    for k in ("trimmed", "auto_trimmed", "auto_trim_seen", "kept"):
         meeting.pop(k, None)
     shutil.rmtree(backup, ignore_errors=True)
     return meeting
@@ -417,6 +440,9 @@ def recordings_size() -> tuple[int, int]:
                     possible += int(size - size / ratio)
             except Exception:
                 pass
+        for p in (folder / VIDEO_FILE, folder / ORIGINAL_DIR / VIDEO_FILE):
+            if p.exists():
+                total += p.stat().st_size
     return total, possible
 
 
@@ -994,7 +1020,7 @@ def palette_name(key: str, names: dict) -> str:
 
 
 def options(meeting: dict) -> dict:
-    o = {"audio": True, "transcript": True, "summary": False}
+    o = {"audio": True, "transcript": True, "summary": False, "video": False}
     o.update(meeting.get("options") or {})
     return o
 
@@ -1039,7 +1065,7 @@ CLAUDE_HINTS = {
     "claude-opus-5-5": "Opus 5.5 - most thorough",
 }
 CLAUDE_KEYS_URL = "https://platform.claude.com/settings/keys"
-KEYRING_SERVICE = "Tableside"
+KEYRING_SERVICE = "Tableside Video"
 
 SUMMARY_SYSTEM = """You turn meeting transcripts into clear, accurate meeting notes.
 Rules:

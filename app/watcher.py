@@ -38,7 +38,7 @@ MEETING_APPS = [
     ("opera.exe", "your browser", True),
     ("vivaldi.exe", "your browser", True),
 ]
-OWN_APP = ("tableside.exe", "#python.exe", "#pythonw.exe")
+OWN_APP = ("tableside.exe", "tableside video.exe", "#python.exe", "#pythonw.exe")
 
 
 def _apps_using_mic() -> list[str]:
@@ -103,7 +103,7 @@ def meeting_apps_in_call(include_browsers: bool = True) -> frozenset:
 # Start with Windows
 # --------------------------------------------------------------------------- #
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
-RUN_NAME = "Tableside"
+RUN_NAME = "Tableside Video"
 
 
 def launch_command() -> str:

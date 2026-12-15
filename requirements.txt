@@ -3,9 +3,7 @@ pyaudiowpatch>=0.2.12; sys_platform == "win32"
 faster-whisper>=1.1
 huggingface_hub>=0.23    # downloads the built-in summary AI
 av>=12,<19            # av 19 breaks faster-whisper's audio decoding
-onnxruntime>=1.20
 sherpa-onnx>=1.12
-onnxruntime-genai>=0.10   # built-in AI summaries
 python-docx>=1.1
 openpyxl>=3.1
 numpy
@@ -15,3 +13,7 @@ keyring>=24
 send2trash>=1.8
 pystray>=0.19
 pillow>=10
+windows-capture>=2.0.1,<3; sys_platform == "win32"   # screen and window video
+# newer versions clash with the onnxruntime inside sherpa-onnx (the AI summary then fails to load)
+onnxruntime==1.31.1
+onnxruntime-genai==0.19.0; sys_platform == "win32"

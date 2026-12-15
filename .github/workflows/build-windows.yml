@@ -1,4 +1,4 @@
-# Optional: if this folder is pushed to GitHub, every push builds TablesideSetup.exe
+# Optional: if this folder is pushed to GitHub, every push builds Tableside Video Setup.exe
 # automatically. Download it from the run's "Artifacts" section (Actions tab).
 name: Build Windows installer
 
@@ -18,14 +18,14 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt pyinstaller
-      - name: Build Tableside.exe
+      - name: Build Tableside Video.exe
         run: python -m PyInstaller --noconfirm --clean tableside.spec
       - name: Smoke test the frozen app
         shell: pwsh
         run: |
-          Start-Process -FilePath dist/Tableside/Tableside.exe -ArgumentList "--selftest" -Wait
-          Get-Content "$env:LOCALAPPDATA/Tableside/selftest.txt"
-          if (!(Select-String -Path "$env:LOCALAPPDATA/Tableside/selftest.txt" -Pattern "PASS" -Quiet)) { throw "selftest failed" }
+          Start-Process -FilePath "dist/Tableside Video/Tableside Video.exe" -ArgumentList "--selftest" -Wait
+          Get-Content "$env:LOCALAPPDATA/Tableside Video/selftest.txt"
+          if (!(Select-String -Path "$env:LOCALAPPDATA/Tableside Video/selftest.txt" -Pattern "PASS" -Quiet)) { throw "selftest failed" }
       - name: Install Inno Setup
         run: choco install innosetup -y --no-progress
       - name: Build installer
@@ -33,5 +33,5 @@ jobs:
         shell: pwsh
       - uses: actions/upload-artifact@v4
         with:
-          name: TablesideSetup
-          path: dist/TablesideSetup.exe
+          name: Tableside Video Setup
+          path: dist/Tableside Video Setup.exe

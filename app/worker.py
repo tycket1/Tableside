@@ -27,6 +27,7 @@ import traceback
 from pathlib import Path
 
 import engine as E
+import video as V
 
 
 def track_path(meeting: dict, track: dict) -> Path:
@@ -40,14 +41,17 @@ def unnamed_speakers(meeting: dict) -> list[str]:
     return [k for k in keys if k.startswith("S") and not names.get(k)]
 
 
+JOB_NAMES = {"process": "Transcription", "summary": "AI summary", "video": "Finishing the video"}
+
+
 # --------------------------------------------------------------------------- #
 # Main-process side
 # --------------------------------------------------------------------------- #
 class JobRunner:
     """Starts the worker process, forwards its messages to `post`, and restarts it if it dies.
 
-    `put(("process", folder, live))` / `put(("summary", folder, False))` queue a job, like
-    the old thread queue did. The settings in effect at that moment go with the job."""
+    `put(("process", folder, live))`, `put(("summary", folder, False))` and
+    `put(("video", folder, False))` queue a job, like the old thread queue did. The settings in effect at that moment go with the job."""
 
     def __init__(self, post, get_settings):
         self.post = post
@@ -103,13 +107,13 @@ class JobRunner:
             print(f"Background worker stopped (exit code {self.proc.exitcode}); restarting it.")
             if pending:
                 kind, folder = pending[0][0], pending[0][1]
-                text = (f"{'Transcription' if kind == 'process' else 'AI summary'} stopped unexpectedly "
-                        f"(the PC may have run low on memory). Try again with a smaller speech model "
-                        f"in Settings.")
+                text = (f"{JOB_NAMES[kind]} stopped unexpectedly "
+                        f"(the PC may have run low on memory). Try again"
+                        + (" with a smaller speech model in Settings." if kind == "process" else "."))
                 try:
                     m = E.read_meeting(Path(folder))
                     if m:   # a crash during the summary still leaves a good transcript
-                        m["status"] = "ready" if m.get("status") == "summarizing" else "error"
+                        m["status"] = "ready" if m.get("status") == "summarizing" or kind == "video" else "error"
                         m["error"] = text
                         E.write_meeting(m)
                 except Exception:
@@ -156,7 +160,7 @@ def _lower_priority():
 
 
 def _setup_log():
-    # A windowed Tableside.exe has no console; write to the same log as the main process.
+    # A windowed .exe has no console; write to the same log as the main process.
     if sys.stdout is None or sys.stderr is None or getattr(sys, "frozen", False):
         try:
             E.APP_DATA.mkdir(parents=True, exist_ok=True)
@@ -213,6 +217,8 @@ class Worker:
         try:
             if kind == "process":
                 self._process(folder, live, settings)
+            elif kind == "video":
+                self._video(folder)
             else:
                 self._summarize(folder, settings)
         except Exception as e:
@@ -222,8 +228,7 @@ class Worker:
                 m["status"] = "error"
                 m["error"] = str(e)
                 E.write_meeting(m)
-            self.post("error", folder, f"{'Transcription' if kind == 'process' else 'AI summary'} "
-                                       f"failed: {e}")
+            self.post("error", folder, f"{JOB_NAMES[kind]} failed: {e}")
         finally:
             self.pct.pop(folder, None)
             self.post("refresh", folder)
@@ -241,6 +246,62 @@ class Worker:
             self._speakers = E.SpeakerEngine(log=lambda t: prog(None, t))
         return self._speakers
 
+    def _sync_video(self, m: dict) -> bool:
+        """Build or re-cut the video. False if it couldn't be done (the rest carries on)."""
+        folder = m["folder"]
+        if not V.needs_work(m):
+            if E.options(m)["video"] and not m.get("video"):
+                m["video"] = {"error": "The video couldn't be recorded."}
+                E.write_meeting(m)
+            return True
+        last = {"pct": -1}
+
+        def progress(frac, text):
+            pct = int(frac * 100)
+            if pct != last["pct"]:
+                last["pct"] = pct
+                self.post("progress", folder, pct, f"{text} {pct}%")
+        try:
+            V.sync_video(m, progress)
+            return True
+        except Exception as e:
+            traceback.print_exc()
+            text = ("The video is open in another program. Close it, then press Finish video."
+                    if isinstance(e, PermissionError) else f"The video couldn't be finished: {e}")
+            m.setdefault("video", {})["error"] = text
+            E.write_meeting(m)
+            return False
+
+    def _video(self, folder: str):
+        m = E.read_meeting(Path(folder))
+        m["status"] = "processing"
+        E.write_meeting(m)
+        self.post("refresh", folder)
+        self._sync_video(m)
+        if self._audio_not_needed(m):
+            self._delete_audio(m)
+        m["status"] = "ready"
+        m.pop("error", None)
+        E.write_meeting(m)
+
+    @staticmethod
+    def _audio_not_needed(m: dict) -> bool:
+        """The Audio box was unticked and nothing depends on the sound files any more. If a video was
+        wanted but there isn't a finished one, the audio is kept: it may be all there is."""
+        opts = E.options(m)
+        return (not opts["audio"] and not m.get("imported") and not m.get("audio_deleted")
+                and not V.needs_work(m) and (not opts["video"] or V.video_file(m) is not None))
+
+    @staticmethod
+    def _delete_audio(m: dict):
+        for t in m["tracks"]:
+            try:
+                track_path(m, t).unlink()
+            except OSError:
+                pass
+        m["audio_deleted"] = True
+        E.write_meeting(m)
+
     def _process(self, folder: str, live: bool, settings: dict):
         m = E.read_meeting(Path(folder))
         m["status"] = "processing"
@@ -248,6 +309,7 @@ class Worker:
         E.write_meeting(m)
         self.post("refresh", folder)
         opts = E.options(m)
+        self._sync_video(m)     # first, so it can be watched while the transcript is being made
         if live and settings.get("auto_trim", True) and "untrimmed" not in m:
             self.post("progress", folder, 1, "Checking for long silences…")
             try:   # cut dead air before transcribing it (saves time, too)
@@ -255,6 +317,7 @@ class Worker:
                 if bounds:
                     E.trim_meeting(m, *bounds, auto=True)
                     E.write_meeting(m)
+                    self._sync_video(m)
             except Exception:
                 traceback.print_exc()
 
@@ -272,6 +335,8 @@ class Worker:
 
         meeting_tracks = [track_path(m, t) for t in m["tracks"] if t["kind"] == "meeting"]
         mic_tracks = [track_path(m, t) for t in m["tracks"] if t["kind"] == "me"]
+        if m.get("audio_deleted") and V.video_file(m):     # only the video was kept; use its sound
+            meeting_tracks, mic_tracks = [V.video_file(m)], []
         for p in meeting_tracks + mic_tracks:
             if not p.exists():
                 raise RuntimeError(f"The audio file is missing: {p}")
@@ -380,14 +445,8 @@ class Worker:
         E.export_files(m)
         E.write_meeting(m)
 
-        if not opts["audio"] and not m.get("imported"):
-            for t in m["tracks"]:
-                try:
-                    track_path(m, t).unlink()
-                except OSError:
-                    pass
-            m["audio_deleted"] = True
-            E.write_meeting(m)
+        if self._audio_not_needed(m):
+            self._delete_audio(m)
 
         self.post("processed", folder, need_names and live)
         if m["status"] == "summarizing":

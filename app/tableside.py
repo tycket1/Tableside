@@ -1,7 +1,7 @@
 """
-Tableside - meeting notes for Zoom, Teams, or any call on your PC.
+Tableside Video - meeting notes and video for Zoom, Teams, or any call on your PC.
 
-Records your speakers and microphone, works out who said what, and writes the
+Records your screen, speakers and microphone, works out who said what, and writes the
 transcript and an optional AI summary to Word and Excel.
 """
 
@@ -27,7 +27,9 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 import numpy as np
 
 import engine as E
+import highlight as H
 import recorder as R
+import video as V
 import watcher as W
 import worker as WK
 
@@ -38,6 +40,7 @@ BRAND = "#E8503A"
 BRAND_HOVER = "#CC3F2A"
 STOP_RED = "#C62828"
 STOP_HOVER = "#A11F1F"
+PICK_BLUE = "#005FB8"
 ME_COLOR = "#E8503A"
 SPEAKER_COLORS = ["#2F6FEB", "#1F9D74", "#9B51E0", "#D6336C", "#B07D00",
                   "#0E9AA7", "#7A5AF8", "#E8590C", "#5C7CFA", "#2B8A3E"]
@@ -51,7 +54,8 @@ DEFAULT_SETTINGS = {
     "speaker_device": "", "mic_device": "", "your_name": "",
     "whisper_model": "small.en", "detect_speakers": True,
     "theme": "system",
-    "opt_audio": True, "opt_transcript": True, "opt_summary": False,
+    "opt_audio": True, "opt_video": True, "opt_transcript": True, "opt_summary": False,
+    "video_screen": 0, "video_quality": "standard", "video_border": True,     # screen number, 0 = main
     "ai_provider": "local", "claude_model": E.CLAUDE_MODELS[0], "ollama_model": "llama3.1:8b",
     "guess_names": True,
     "watch_meetings": True, "watch_browsers": True, "auto_stop": True,
@@ -59,6 +63,27 @@ DEFAULT_SETTINGS = {
     "auto_trim": True, "silence_stop": True, "silence_minutes": 10,
 }
 BUSY = ("queued", "processing", "summarizing")
+
+
+def copy_from_audio_app() -> None:
+    """First run: bring over name, devices, remembered voices and the AI key from Tableside, if it's
+    installed. They're copies; nothing in that app changes."""
+    if E.SETTINGS_FILE.exists():
+        return
+    for name in (E.SETTINGS_FILE.name, E.VOICES_FILE.name):
+        src, dest = E.AUDIO_APP_DATA / name, E.APP_DATA / name
+        try:
+            if src.exists() and not dest.exists():
+                dest.write_bytes(src.read_bytes())
+        except OSError:
+            traceback.print_exc()
+    try:
+        import keyring
+        key = keyring.get_password("Tableside", "anthropic_api_key")
+        if key and not E.get_api_key():
+            E.set_api_key(key)
+    except Exception:
+        pass
 
 
 def load_settings() -> dict:
@@ -150,6 +175,64 @@ class ReadOnlyText(tk.Text):
 # --------------------------------------------------------------------------- #
 # Main window
 # --------------------------------------------------------------------------- #
+class PreviewBox(tk.Canvas):
+    """Live picture of what's being (or about to be) recorded. Takes only the height there's room for."""
+    SMALLEST, GAP = 72, 10
+
+    def __init__(self, master, tallest: int):
+        super().__init__(master, highlightthickness=0, bd=0, height=1, width=1)
+        self.tallest = round(tallest * max(1.0, master.winfo_fpixels("1i") / 96))
+        self.h = 0                      # 0 = not shown
+        self.live = None                # V.Picture
+        self.last = None                # newest picture as a PIL image
+        self.seen = 0
+        self.note = ""
+        self.photo = None
+
+    def fit(self, room: int) -> bool:
+        """Use up to `room` pixels of height. True if it's big enough to show."""
+        h = min(self.tallest, room - self.GAP)
+        h = h // 4 * 4 if h >= self.SMALLEST else 0
+        if h != self.h:
+            self.h = h
+            if h:
+                self.configure(height=h, width=h * 16 // 9)
+                self._draw()
+        return bool(h)
+
+    def follow(self, live, note: str):
+        """Show pictures from `live` (None = nothing to show), or `note` until there is one."""
+        if live is not self.live:
+            self.live, self.last, self.seen = live, None, 0
+            self._draw()
+        new = live.read(self.seen) if live is not None and self.h else None
+        if new:
+            from PIL import Image
+            self.seen = new[0]
+            self.last = Image.frombytes("RGB", new[1:3], new[3])
+        if new or note != self.note:
+            self.note = note
+            self._draw()
+
+    def _draw(self):
+        self.delete("all")
+        if not self.h:
+            return
+        w, h = self.h * 16 // 9, self.h
+        self.create_rectangle(0, 0, w, h, fill="#111111", width=0)
+        if self.last is not None:
+            from PIL import Image
+            k = min(w / self.last.width, h / self.last.height)
+            im = self.last.resize((max(1, round(self.last.width * k)), max(1, round(self.last.height * k))),
+                                  Image.BILINEAR)
+            self.photo = tk.PhotoImage(master=self, format="ppm",
+                                       data=b"P6 %d %d 255 " % im.size + im.tobytes())
+            self.create_image(w // 2, h // 2, image=self.photo)
+        else:
+            self.create_text(w // 2, h // 2, text=self.note, fill="#bbbbbb", width=w - 20,
+                             justify="center", font=("Segoe UI", 9))
+
+
 class App:
     def __init__(self, root: tk.Tk, background: bool = False):
         self.root = root
@@ -168,6 +251,13 @@ class App:
         self.current: str | None = None
         self.session: dict | None = None
         self.recorders: list = []
+        self.screen: V.ScreenRecorder | None = None
+        self.sources: list[dict] = []          # screens and windows that can be recorded
+        self.preview: V.LivePreview | None = None      # main page, before recording
+        self.border = H.Border(STOP_RED)        # around what's being recorded
+        self.pick_border = H.Border(PICK_BLUE)  # shown briefly when a screen or window is picked
+        self._pick_hide = None
+        self._borders_ok = True
         self.pa = None
         self._suppress_select = False
         self.dots: list = []   # coloured classic labels to repaint after theme changes
@@ -189,6 +279,7 @@ class App:
         threading.Thread(target=self._watch_loop, daemon=True).start()
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         root.after(120, self._poll)
+        root.after(500, self._follow_borders)
         self._start_tray()
         if background:
             root.withdraw()
@@ -303,7 +394,7 @@ class App:
         brand = ttk.Frame(side, style="Side.TFrame")
         brand.grid(row=0, column=0, sticky="ew", padx=18, pady=(18, 14))
         ttk.Label(brand, image=self.img[32], style="Side.TLabel").pack(side="left")
-        ttk.Label(brand, text="  Tableside", style="Brand.TLabel").pack(side="left")
+        ttk.Label(brand, text="  " + E.APP_NAME, style="Brand.TLabel").pack(side="left")
 
         self.new_btn = PillButton(side, "＋  New recording", self.on_new_button)
         self.new_btn.grid(row=1, column=0, sticky="ew", padx=16, pady=(0, 14))
@@ -360,7 +451,9 @@ class App:
         f.grid(row=1, column=0)
         f.columnconfigure(0, weight=1)
 
-        ttk.Label(f, image=self.img[64]).grid(row=0, column=0, pady=(0, 10))
+        self.home_outer, self.home_page = outer, f
+        self.home_logo = ttk.Label(f, image=self.img[64])
+        self.home_logo.grid(row=0, column=0, pady=(0, 10))
         ttk.Label(f, text="New meeting", style="H1.TLabel").grid(row=1, column=0)
         ttk.Label(f, text="Press record when your call starts. No bot joins the meeting.",
                   style="Muted.TLabel").grid(row=2, column=0, pady=(2, 18))
@@ -374,7 +467,10 @@ class App:
         self.opt_audio = tk.BooleanVar(value=self.settings["opt_audio"])
         self.opt_transcript = tk.BooleanVar(value=self.settings["opt_transcript"])
         self.opt_summary = tk.BooleanVar(value=self.settings["opt_summary"])
+        self.opt_video = tk.BooleanVar(value=self.settings["opt_video"])
+        self.source_var = tk.StringVar()
         rows = [
+            (self.opt_video, "Video recording", "A video of your screen or one window, with the meeting's sound"),
             (self.opt_audio, "Audio recording", "Keep the audio file of the meeting"),
             (self.opt_transcript, "Transcript", "Who said what, word for word, with timestamps"),
             (self.opt_summary, "AI summary", "Overview, decisions and action items"),
@@ -386,10 +482,19 @@ class App:
             ttk.Checkbutton(opts, text=label, variable=var, style="Option.TCheckbutton",
                             command=lambda v=var: self._options_changed(v)).grid(
                 row=i * 2, column=0, sticky="w", pady=(6, 0))
-            lab = ttk.Label(opts, text=hint, style="Small.TLabel")
-            lab.grid(row=i * 2 + 1, column=0, sticky="w", padx=(30, 0))
+            below = ttk.Frame(opts)
+            below.grid(row=i * 2 + 1, column=0, sticky="ew", padx=(30, 0))
+            lab = ttk.Label(below, text=hint, style="Small.TLabel")
+            lab.pack(anchor="w")
+            if var is self.opt_video:
+                self.source_box = ttk.Combobox(below, textvariable=self.source_var, state="readonly",
+                                               postcommand=self._load_sources)
+                self.source_box.pack(fill="x", pady=(4, 2))
+                self.source_box.bind("<<ComboboxSelected>>", self._source_picked)
+                self.home_preview = PreviewBox(below, 160)
             if var is self.opt_summary:
                 self.summary_note = lab
+        opts.columnconfigure(0, weight=1)
 
         self.start_btn = PillButton(f, "●   Start recording", self.start_recording, size=13)
         self.start_btn.grid(row=7, column=0, sticky="ew", pady=(24, 8), ipady=4)
@@ -406,6 +511,8 @@ class App:
         f = ttk.Frame(outer)
         f.grid(row=1, column=0)
         f.columnconfigure(1, weight=1)
+        self.rec_outer, self.rec_page = outer, f
+        self.rec_preview = PreviewBox(f, 216)
 
         self.rec_dot = tk.Label(f, text="●", fg=STOP_RED, font=("Segoe UI", 14))
         self.rec_dot.grid(row=0, column=0, sticky="e")
@@ -426,9 +533,11 @@ class App:
 
         self.stop_btn = PillButton(f, "■   Stop recording", self.stop_recording,
                                    color=STOP_RED, hover=STOP_HOVER, size=13)
-        self.stop_btn.grid(row=7, column=0, columnspan=2, sticky="ew", ipady=4)
+        self.rec_video = ttk.Label(f, text="", style="Muted.TLabel", wraplength=420, justify="center")
+        self.rec_video.grid(row=7, column=0, columnspan=2, pady=(0, 18))      # the preview goes in row 8
+        self.stop_btn.grid(row=9, column=0, columnspan=2, sticky="ew", ipady=4)
         ttk.Label(f, text="Tip: wear headphones for the cleanest transcript.",
-                  style="Small.TLabel").grid(row=8, column=0, columnspan=2, pady=(12, 0))
+                  style="Small.TLabel").grid(row=10, column=0, columnspan=2, pady=(12, 0))
         return outer
 
     def _build_meeting(self, parent):
@@ -456,15 +565,15 @@ class App:
         bar = ttk.Frame(f)
         bar.grid(row=3, column=0, sticky="ew", pady=(10, 10))
         self.btn_names = ttk.Button(bar, text="Name speakers", command=self.name_speakers)
-        self.btn_word = ttk.Button(bar, text="Open in Word", command=lambda: self.open_export("docx"))
-        self.btn_excel = ttk.Button(bar, text="Open in Excel", command=lambda: self.open_export("xlsx"))
+        self.btn_word = ttk.Button(bar, text="Word", command=lambda: self.open_export("docx"))
+        self.btn_excel = ttk.Button(bar, text="Excel", command=lambda: self.open_export("xlsx"))
+        self.btn_video = ttk.Button(bar, text="▶  Play video", command=self.play_video)
         self.btn_audio = ttk.Button(bar, text="▶  Play audio", command=self.play_audio)
         self.btn_trim = ttk.Button(bar, text="✂  Trim", command=self.open_trim)
-        self.btn_folder = ttk.Button(bar, text="Show folder", command=lambda: open_path(self.current))
         self.btn_more = ttk.Button(bar, text="More ▾", command=self._more_menu)
-        for b in (self.btn_names, self.btn_word, self.btn_excel, self.btn_audio, self.btn_trim, self.btn_folder):
+        self.btn_more.pack(side="right")       # first, so a narrow window never cuts it off
+        for b in (self.btn_names, self.btn_word, self.btn_excel, self.btn_audio, self.btn_trim):
             b.pack(side="left", padx=(0, 8))
-        self.btn_more.pack(side="right")
 
         self.tabs = ttk.Notebook(f)
         self.tabs.grid(row=4, column=0, sticky="nsew")
@@ -498,6 +607,7 @@ class App:
         if not self.title_var.get().strip():
             self.title_var.set(f"Meeting {dt.datetime.now():%b %d}")
         self._update_device_hint()
+        self._load_sources()
         self._options_changed()
         self.home_view.tkraise()
         self.title_entry.focus_set()
@@ -535,7 +645,7 @@ class App:
                     self.opt_summary.set(False)
         if changed is self.opt_transcript and not self.opt_transcript.get():
             self.opt_summary.set(False)
-        if not self.opt_audio.get() and not self.opt_transcript.get():
+        if not self.opt_audio.get() and not self.opt_transcript.get() and not self.opt_video.get():
             if changed is self.opt_audio:
                 self.opt_transcript.set(True)
             else:
@@ -546,10 +656,125 @@ class App:
                 self.settings["ai_provider"],
                 "made on this PC, free" + ("" if E.local_model_ready() else " (one-time download)"))
             self.summary_note.configure(text=f"Overview, decisions and action items - {where}")
-        for k, var in (("opt_audio", self.opt_audio), ("opt_transcript", self.opt_transcript),
+        self.source_box.configure(state="readonly" if self.opt_video.get() else "disabled")
+        for k, var in (("opt_audio", self.opt_audio), ("opt_video", self.opt_video), ("opt_transcript", self.opt_transcript),
                        ("opt_summary", self.opt_summary)):
             self.settings[k] = var.get()
         save_settings(self.settings)
+
+    def _load_sources(self):
+        """Refresh the list of screens and windows, keeping the choice if it's still there."""
+        old = self._source()
+        try:
+            self.sources = V.list_sources()
+        except Exception:
+            traceback.print_exc()
+            self.sources = []
+        self.source_box["values"] = [s["label"] for s in self.sources]
+        key = lambda s: (s["kind"], s.get("index") or s.get("hwnd"))
+        pick = next((s for s in self.sources if old and key(s) == key(old)), None)
+        if pick is None:
+            wanted = self.settings.get("video_screen", 0)
+            screens = [s for s in self.sources if s["kind"] == "screen"]
+            pick = (next((s for s in screens if s["index"] == wanted), None)
+                    or next((s for s in screens if s["main"]), None))
+        self.source_var.set(pick["label"] if pick else "")
+
+    def _source(self) -> dict | None:
+        return next((s for s in self.sources if s["label"] == self.source_var.get()), None)
+
+    def _source_picked(self, _e=None):
+        self.source_box.selection_clear()
+        s = self._source()
+        if s and not self.session and self._borders_ok and self.settings.get("video_border", True):
+            self.pick_border.show(s)            # "this one?"
+            if self._pick_hide:
+                self.root.after_cancel(self._pick_hide)
+            self._pick_hide = self.root.after(2500, self.pick_border.hide)
+        if s and s["kind"] == "screen":        # windows come and go, so only a screen is remembered
+            self.settings["video_screen"] = 0 if s["main"] else s["index"]
+            save_settings(self.settings)
+
+    # ------------------------------------------------------ border and preview
+    def _follow_borders(self):
+        """Red border around what's being recorded, kept on it as it moves."""
+        try:
+            rec = self.screen
+            on = (rec is not None and rec.state == "recording" and self._borders_ok
+                  and self.settings.get("video_border", True))
+            if on and self.border.source is None:
+                self.pick_border.hide()
+                self.border.show(rec.source)
+            elif not on and self.border.source is not None:
+                self.border.hide()
+            self.border.update()
+            self.pick_border.update()
+        except Exception:
+            traceback.print_exc()
+            self._borders_ok = False        # don't fail 20 times a second; recording carries on
+        self.root.after(50 if self.border.source or self.pick_border.source else 250, self._follow_borders)
+
+    def _update_preview(self):
+        visible = not self.hidden and self.root.state() != "iconic"
+        s = self._source()
+        want = s if visible and not self.session and self.current is None and self.opt_video.get() else None
+        key = lambda x: x and (x["kind"], x.get("index") or x.get("hwnd"))
+        if self.preview and key(self.preview.source) != key(want):
+            self.preview.stop()
+            self.preview = None
+        if want and not self.preview:
+            self.preview = V.LivePreview(want)
+        if not visible:
+            return
+        if self.session:
+            box, outer, page = self.rec_preview, self.rec_outer, self.rec_page
+            live = self.screen.picture if self.screen and self.screen.state != "failed" else None
+            note = "Waiting for a picture…"
+        else:
+            box, outer, page = self.home_preview, self.home_outer, self.home_page
+            live = self.preview.picture if self.preview else None
+            note = "Waiting for a picture…\nIf the window is minimized, open it."
+            if not want:
+                if self.current is None and box.winfo_manager():        # video was unticked
+                    box.pack_forget()
+                    self.home_logo.grid()
+                return
+        # the height everything else on the page needs decides how big the preview can be
+        logo = self.home_logo.winfo_reqheight() + 10 if page is self.home_page and self.home_logo.winfo_manager() else 0
+        rest = page.winfo_reqheight() - logo - (box.winfo_reqheight() + box.GAP if box.winfo_manager() else 0)
+        show = box.fit(outer.winfo_height() - rest - 12) and live is not None
+        if show and not box.winfo_manager():
+            if page is self.home_page:
+                self.home_logo.grid_remove()
+                box.pack(anchor="w", pady=(6, box.GAP - 6))
+            else:
+                box.grid(row=8, column=0, columnspan=2, pady=(0, box.GAP))
+        elif not show and box.winfo_manager():
+            if page is self.home_page:
+                box.pack_forget()
+                self.home_logo.grid()
+            else:
+                box.grid_remove()
+        box.follow(live, note)
+
+    def _source_to_record(self) -> dict | None:
+        """The chosen screen or window. Asks before recording anything the user didn't pick."""
+        if not self.opt_video.get():
+            return None
+        if not self.sources:
+            self._load_sources()
+        s = self._source()
+        if s and V.source_exists(s):
+            return s
+        self._load_sources()
+        s = self._source()
+        if self.hidden:
+            self.show_window()
+        if s and messagebox.askyesno(E.APP_NAME, "The window or screen you picked isn't there any more.\n\n"
+                                                 f"Record “{s['label']}” instead? “No” records without video.",
+                                     parent=self.root):
+            return s
+        return None
 
     def _update_device_hint(self):
         spk = self.settings.get("speaker_device") or "default speakers"
@@ -623,6 +848,10 @@ class App:
         self._enable(self.btn_word, has_files)
         self._enable(self.btn_excel, has_files)
         self._enable(self.btn_audio, audio is not None)
+        self.btn_video.pack_forget()           # the video has the sound too, so show one or the other
+        self.btn_audio.pack_forget()
+        (self.btn_video if V.video_file(m) else self.btn_audio).pack(
+            side="left", padx=(0, 8), before=self.btn_trim)
         self._enable(self.btn_trim, bool(E.recorded_tracks(m)) and m.get("status") not in BUSY + ("recording",))
 
         self._render_summary(m)
@@ -670,7 +899,14 @@ class App:
             buttons = [("Try again", lambda: self.retry(folder))]
         elif status == "interrupted":
             msg = "Tableside closed before this meeting was finished."
-            buttons = [("Transcribe now", lambda: self.queue_process(folder))]
+            if self._only_video_left(m):
+                buttons = [("Finish video", lambda: self.queue_video(folder))]
+            else:
+                buttons = [("Transcribe now", lambda: self.queue_process(folder))]
+        elif (m.get("video") or {}).get("error"):
+            msg = m["video"]["error"]
+            buttons = ([("Finish video", lambda: self.queue_video(folder))] if V.needs_work(m)
+                       else [("OK", lambda: self._ack_video(folder))])
         elif unnamed_speakers(m):
             n = len(unnamed_speakers(m))
             msg = (f"{n} voice{'s' if n > 1 else ''} found. Name them so the notes say who said what."
@@ -741,7 +977,7 @@ class App:
             if m.get("status") in BUSY:
                 text = "The transcript will appear here when it's ready."
             elif not opts["transcript"]:
-                text = "This meeting was saved as audio only.\nUse  More ▾  →  Create transcript  to transcribe it."
+                text = "This meeting was saved without a transcript.\nUse  More ▾  →  Create transcript  to transcribe it."
             else:
                 text = "No transcript yet."
             t.write([(text, "placeholder")])
@@ -768,13 +1004,18 @@ class App:
             return
         busy = m.get("status") in BUSY
         menu = tk.Menu(self.root, tearoff=0)
+        menu.add_command(label="Show folder", command=lambda: open_path(self.current))
+        menu.add_separator()
         has_seg = "segments" in m
         menu.add_command(label="Create transcript" if not has_seg else "Transcribe again",
                          command=lambda: self.queue_process(self.current, force_transcript=True),
-                         state="disabled" if busy or self._audio_file(m) is None else "normal")
+                         state="normal" if not busy and (self._audio_file(m) or V.video_file(m)) else "disabled")
         menu.add_command(label="Create AI summary" if not m.get("summary") else "Rewrite AI summary",
                          command=lambda: self.queue_summary(self.current),
                          state="normal" if has_seg and m.get("segments") and not busy else "disabled")
+        if V.video_file(m):
+            menu.add_command(label="Play audio only", command=self.play_audio,
+                             state="normal" if self._audio_file(m) else "disabled")
         menu.add_command(label="Trim recording…", command=self.open_trim,
                          state="normal" if E.recorded_tracks(m) and not busy else "disabled")
         if m.get("untrimmed"):
@@ -797,6 +1038,12 @@ class App:
     def play_audio(self):
         m = self.meetings.get(self.current)
         p = self._audio_file(m) if m else None
+        if p:
+            open_path(p)
+
+    def play_video(self):
+        m = self.meetings.get(self.current)
+        p = V.video_file(m) if m else None
         if p:
             open_path(p)
 
@@ -824,7 +1071,7 @@ class App:
         m = self.meetings.get(folder)
         if not m:
             return
-        if not messagebox.askyesno(E.APP_NAME, f"Delete “{m.get('title')}”?\n\nThe audio, transcript and "
+        if not messagebox.askyesno(E.APP_NAME, f"Delete “{m.get('title')}”?\n\nThe video, audio, transcript and "
                                                "notes go to the Recycle Bin.", icon="warning", parent=self.root):
             return
         try:
@@ -863,9 +1110,12 @@ class App:
         mic_name = self.settings.get("mic_device") or d_mic
         mic = None if mic_name == R_NO_MIC else (mics.get(mic_name) or mics.get(d_mic))
 
+        source = self._source_to_record()
         title = self.title_var.get().strip() or f"Meeting {dt.datetime.now():%b %d}"
         opts = {"audio": self.opt_audio.get(), "transcript": self.opt_transcript.get(),
-                "summary": self.opt_summary.get()}
+                "summary": self.opt_summary.get(), "video": source is not None}
+        if not (opts["audio"] or opts["transcript"] or opts["video"]):
+            opts["audio"] = True           # video was the only thing ticked, and it was turned down
         started = dt.datetime.now()
         folder = E.NOTES_ROOT / f"{started:%Y-%m-%d %H%M%S} {E.safe_name(title)}"
         folder.mkdir(parents=True, exist_ok=True)
@@ -888,6 +1138,14 @@ class App:
         for r in recs:
             r.start(t0)
         self.recorders = recs
+        self.rec_video.configure(text="")
+        if source:
+            try:
+                self.screen = V.ScreenRecorder(source, folder, self.settings.get("video_quality"), t0)
+                self.rec_video.configure(text="Starting the video…")
+            except Exception:
+                traceback.print_exc()
+                self.rec_video.configure(text="⚠  The video couldn't start. Audio is still recording.")
         meeting = {"folder": str(folder), "version": 1, "title": title, "started": started.isoformat(),
                    "options": opts, "status": "recording",
                    "tracks": [{"file": r.path.name, "kind": r.speaker} for r in recs]}
@@ -897,7 +1155,7 @@ class App:
                         "quiet_since": None}
         self._close_toast()
         self._update_tray()
-        keep = [n for n, on in (("audio", opts["audio"]), ("transcript", opts["transcript"]),
+        keep = [n for n, on in (("video", opts["video"]), ("audio", opts["audio"]), ("transcript", opts["transcript"]),
                                 ("AI summary", opts["summary"])) if on]
         self.rec_title.configure(text=title)
         self.rec_opts.configure(text="Creating: " + ", ".join(keep))
@@ -917,11 +1175,15 @@ class App:
             except Exception:
                 traceback.print_exc()
         self.recorders = []
+        if self.screen:
+            self.screen.stop(stop)
+            self.screen = None
         folder = self.session["folder"]
         m = E.read_meeting(Path(folder))
         m["duration"] = stop - self.session["t0"]
         opts = E.options(m)
-        m["status"] = "queued" if opts["transcript"] or opts["summary"] else "ready"
+        words = opts["transcript"] or opts["summary"]
+        m["status"] = "queued" if words or opts["video"] else "ready"
         E.write_meeting(m)
         self.session = None
         self.new_btn.configure(text="＋  New recording")
@@ -930,7 +1192,7 @@ class App:
         self._update_tray()
         self.spk_meter["value"] = self.mic_meter["value"] = 0
         if m["status"] == "queued":
-            self.jobs.put(("process", folder, True))
+            self.jobs.put(("process" if words else "video", folder, words))
         self.refresh_library()
         self.tree.selection_set(folder)
         self.show_meeting(folder)
@@ -948,6 +1210,30 @@ class App:
         E.write_meeting(m)
         self.jobs.put(("process", folder, False))
         self.refresh_library()
+        self.show_meeting(folder)
+
+    def queue_video(self, folder):
+        """Finish the video, or cut it to match the trimmed audio."""
+        m = E.read_meeting(Path(folder))
+        if not m or m.get("status") in BUSY:
+            return
+        m["status"] = "queued"
+        if m.get("video"):
+            m["video"].pop("error", None)
+        self.errors.pop(folder, None)
+        E.write_meeting(m)
+        self.jobs.put(("video", folder, False))
+        self.refresh_library()
+        self.show_meeting(folder)
+
+    @staticmethod
+    def _only_video_left(m) -> bool:
+        return V.needs_work(m) and ("segments" in m or not E.options(m)["transcript"])
+
+    def _ack_video(self, folder):
+        m = E.read_meeting(Path(folder))
+        m["video"] = {"failed": True}
+        E.write_meeting(m)
         self.show_meeting(folder)
 
     def queue_summary(self, folder):
@@ -973,6 +1259,8 @@ class App:
         m = E.read_meeting(Path(folder))
         if m and "segments" in m and E.options(m)["summary"] and not m.get("summary"):
             self.queue_summary(folder)
+        elif m and self._only_video_left(m):
+            self.queue_video(folder)
         else:
             self.queue_process(folder)
 
@@ -1067,9 +1355,26 @@ class App:
                 meter = self.spk_meter if r.speaker == "meeting" else self.mic_meter
                 meter["value"] = min(100, r.level * 140)
                 r.level *= 0.5
+            if self.screen and self.screen.poll():
+                self._screen_news()
             self._check_call_ended()
             self._check_silence()
+        try:
+            self._update_preview()
+        except Exception:
+            traceback.print_exc()
         self.root.after(150, self._poll)
+
+    def _screen_news(self):
+        text = self.screen.text
+        if self.screen.state == "failed":
+            print(f"Video stopped: {text}")
+            text = "The video isn't recording. Audio is still recording."
+        if text:
+            self._notify(text)
+        s = self.screen.source
+        what = s.get("title") or s["label"]
+        self.rec_video.configure(text="⚠  " + text if text else f"●  Recording video of {what}")
 
     def _prompt_names(self, folder):
         if self.session:  # don't interrupt a new recording; the banner will wait
@@ -1175,13 +1480,13 @@ class App:
             self._tray_imgs = {"idle": base, "rec": rec}
             post = lambda a: (lambda icon, item: self.post("tray", a))
             menu = pystray.Menu(
-                pystray.MenuItem("Open Tableside", post("open"), default=True),
+                pystray.MenuItem("Open " + E.APP_NAME, post("open"), default=True),
                 pystray.MenuItem(lambda item: "Stop recording" if self.session else "Start recording",
                                  post("record")),
                 pystray.Menu.SEPARATOR,
-                pystray.MenuItem("Quit Tableside", post("quit")),
+                pystray.MenuItem("Quit " + E.APP_NAME, post("quit")),
             )
-            self.tray = pystray.Icon("Tableside", base, "Tableside", menu)
+            self.tray = pystray.Icon(E.APP_NAME, base, E.APP_NAME, menu)
             self.tray.run_detached()
         except Exception:
             traceback.print_exc()
@@ -1193,7 +1498,7 @@ class App:
         try:
             rec = self.session is not None
             self.tray.icon = self._tray_imgs["rec" if rec else "idle"]
-            self.tray.title = "Tableside - recording" if rec else "Tableside"
+            self.tray.title = E.APP_NAME + (" - recording" if rec else "")
             self.tray.update_menu()
         except Exception:
             pass
@@ -1235,6 +1540,9 @@ class App:
             return
         m["auto_trim_seen"] = True
         E.write_meeting(m)
+        if V.needs_work(m):
+            self.queue_video(folder)
+            return
         self.refresh_library()
         self.show_meeting(folder)
 
@@ -1244,7 +1552,11 @@ class App:
             return
         # an automatic cut happens before transcribing, so the full recording needs a transcript
         needs_transcript = (m.get("untrimmed", {}).get("segments") is None and "segments" in m)
-        E.undo_trim(m)
+        try:
+            E.undo_trim(m)
+        except PermissionError:
+            self._error("The video or audio is open in another program. Close it and try again.")
+            return
         if needs_transcript:
             E.write_meeting(m)
             self.queue_process(folder)
@@ -1335,7 +1647,7 @@ class App:
             return
         if not self.settings.get("your_name"):
             guess = (os.environ.get("USERNAME") or os.environ.get("USER") or "").split(".")[0].title()
-            name = simpledialog.askstring("Welcome to Tableside",
+            name = simpledialog.askstring("Welcome to " + E.APP_NAME,
                                           "What's your name?\nIt labels your voice in transcripts.",
                                           initialvalue=guess, parent=self.root)
             self.settings["your_name"] = (name or guess or "Me").strip()
@@ -1347,7 +1659,7 @@ class App:
             self.hide_window()
             if not self._bg_tip_shown:
                 self._bg_tip_shown = True
-                self._notify("Tableside is still running in the tray and will offer to record "
+                self._notify(f"{E.APP_NAME} is still running in the tray and will offer to record "
                              "when a meeting starts.")
             return
         self.quit_app()
@@ -1371,13 +1683,15 @@ class App:
         if self.session:
             self.show_window()
             if not messagebox.askyesno(E.APP_NAME, "You're still recording. Stop and quit?\n\n"
-                                                   "The audio is kept and you can transcribe it later."):
+                                                   "The recording is kept and you can finish it later."):
                 return
             for r in self.recorders:
                 try:
                     r.stop(time.monotonic())
                 except Exception:
                     pass
+            if self.screen:
+                self.screen.stop(time.monotonic(), wait=8)
             m = E.read_meeting(Path(self.session["folder"]))
             if m:
                 m["status"] = "interrupted"
@@ -1387,6 +1701,10 @@ class App:
             if not messagebox.askyesno(E.APP_NAME, "Tableside is still working on a meeting. Quit anyway?\n\n"
                                                    "You can finish it next time with “Transcribe now”."):
                 return
+        if self.preview:
+            self.preview.stop()
+        self.border.hide()
+        self.pick_border.hide()
         if self.pa is not None:
             try:
                 self.pa.terminate()
@@ -1584,7 +1902,7 @@ class SettingsDialog(tk.Toplevel):
         super().__init__(app.root)
         self.app = app
         s = app.settings
-        self.title("Tableside settings")
+        self.title(E.APP_NAME + " settings")
         self.transient(app.root)
         self.resizable(False, False)
         self.configure(bg=app.p["bg"])
@@ -1593,7 +1911,7 @@ class SettingsDialog(tk.Toplevel):
         nb = ttk.Notebook(outer)
         nb.pack(fill="both", expand=True)
         pages = {}
-        for name in ("General", "Meetings", "Audio", "AI summary", "Voices"):
+        for name in ("General", "Meetings", "Video", "Audio", "AI summary", "Voices"):
             page = ttk.Frame(nb, padding=18)
             page.columnconfigure(1, weight=1)
             nb.add(page, text=f"  {name}  ")
@@ -1664,7 +1982,7 @@ class SettingsDialog(tk.Toplevel):
              "Stops and transcribes 30 seconds after the call app releases your microphone."),
             (self.bg_var, "Keep running in the system tray when the window is closed",
              "Needed for the pop-ups. Quit from the tray icon."),
-            (self.startup_var, "Start Tableside when Windows starts",
+            (self.startup_var, f"Start {E.APP_NAME} when Windows starts",
              "Starts quietly in the tray so you never forget to turn it on."),
             (self.silence_var, f"Stop recording after {s.get('silence_minutes', 10)} minutes of silence",
              "For when you forget to press Stop. You get 30 seconds to keep recording."),
@@ -1675,6 +1993,27 @@ class SettingsDialog(tk.Toplevel):
             ttk.Checkbutton(mt, text=label, variable=var).grid(row=i * 2, column=0, sticky="w", pady=(8, 0))
             ttk.Label(mt, text=hint, style="Small.TLabel", wraplength=440).grid(
                 row=i * 2 + 1, column=0, sticky="w", padx=(30, 0))
+
+        # Video
+        vd = pages["Video"]
+        self.quality_var = tk.StringVar(value=s.get("video_quality", "standard"))
+        qual = ttk.Frame(vd)
+        for val, label, hint in (
+                ("small", "Small file", "720p, 5 pictures a second. Fine for slides. About 100-200 MB an hour."),
+                ("standard", "Standard", "1080p, 10 pictures a second. Good for most meetings. About 200-350 MB an hour."),
+                ("high", "High detail", "Up to 1440p, 15 pictures a second. For drawings and small text. About 250-500 MB an hour.")):
+            ttk.Radiobutton(qual, text=label, value=val, variable=self.quality_var).pack(anchor="w", pady=(6, 0))
+            ttk.Label(qual, text=hint, style="Small.TLabel").pack(anchor="w", padx=(28, 0))
+        self._row(vd, 0, "Video quality", qual)
+        self.border_var = tk.BooleanVar(value=s.get("video_border", True))
+        ttk.Checkbutton(vd, text="Show a red border around what's being recorded", variable=self.border_var).grid(
+            row=1, column=0, columnspan=2, sticky="w", pady=(16, 0))
+        ttk.Label(vd, text="Only you see it. It isn't in the video.", style="Small.TLabel").grid(
+            row=2, column=0, columnspan=2, sticky="w", padx=(30, 0))
+        ttk.Label(vd, text="Choose the screen or window to record on the main page. A whole screen shows everything "
+                           "on it, including other windows and notifications. One window is recorded even when "
+                           "something covers it, but not while it's minimized.",
+                  style="Small.TLabel", wraplength=440).grid(row=3, column=0, columnspan=2, sticky="w", pady=(14, 0))
 
         # Audio
         a = pages["Audio"]
@@ -1867,6 +2206,8 @@ class SettingsDialog(tk.Toplevel):
         s["silence_stop"] = self.silence_var.get()
         s["auto_trim"] = self.trim_var.get()
         s["theme"] = self.theme_var.get()
+        s["video_quality"] = self.quality_var.get()
+        s["video_border"] = self.border_var.get()
         s["speaker_device"] = self.spk_var.get()
         s["mic_device"] = self.mic_var.get()
         s.update(self._ai_values())
@@ -2134,7 +2475,7 @@ class MeetingToast(Toast):
         self.label = label
         browser = label == "your browser"
         self.header("Call started in your browser" if browser else f"{label} meeting started")
-        ttk.Label(self.body, text="Record it with Tableside?", style="Muted.TLabel").grid(
+        ttk.Label(self.body, text=f"Record it with {E.APP_NAME}?", style="Muted.TLabel").grid(
             row=1, column=1, columnspan=2, sticky="w")
         self.title_var = tk.StringVar(
             value=f"{'Meeting' if browser else label + ' meeting'} {dt.datetime.now():%b %d}".replace(" 0", " "))
@@ -2142,12 +2483,23 @@ class MeetingToast(Toast):
             row=2, column=0, columnspan=3, sticky="ew", pady=(12, 8))
         opts = ttk.Frame(self.body)
         opts.grid(row=3, column=0, columnspan=3, sticky="w")
-        for var, text in ((app.opt_audio, "Audio"), (app.opt_transcript, "Transcript"),
+        for var, text in ((app.opt_video, "Video"), (app.opt_audio, "Audio"), (app.opt_transcript, "Transcript"),
                           (app.opt_summary, "AI summary")):
             ttk.Checkbutton(opts, text=text, variable=var,
                             command=lambda v=var: app._options_changed(v)).pack(side="left", padx=(0, 12))
+        app._load_sources()
+        src = ttk.Combobox(self.body, textvariable=app.source_var, state="readonly",
+                           values=[x["label"] for x in app.sources])
+        src.configure(postcommand=lambda: (app._load_sources(),
+                                           src.configure(values=[x["label"] for x in app.sources])))
+        src.bind("<<ComboboxSelected>>", app._source_picked)
+        show = lambda *_: (src.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(10, 0))
+                           if app.opt_video.get() else src.grid_remove())
+        trace = app.opt_video.trace_add("write", show)
+        self.bind("<Destroy>", lambda e: e.widget is self and app.opt_video.trace_remove("write", trace))
+        show()
         btns = ttk.Frame(self.body)
-        btns.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(14, 0))
+        btns.grid(row=5, column=0, columnspan=3, sticky="ew", pady=(14, 0))
         PillButton(btns, "●  Record", self.record, size=11).pack(side="left", fill="x", expand=True)
         ttk.Button(btns, text="Not now", command=self.on_close).pack(side="left", padx=(8, 0))
         self.after(120_000, self._timeout)
@@ -2240,7 +2592,7 @@ def serve_instance(app: App) -> None:
                 continue
     threading.Thread(target=loop, daemon=True).start()
 def selftest() -> int:
-    """`Tableside.exe --selftest`: checks the bundled parts load. Writes selftest.txt."""
+    """`Tableside Video.exe --selftest`: checks the bundled parts load. Writes selftest.txt."""
     out = []
     try:
         import av, ctranslate2, docx, openpyxl, sv_ttk, keyring, send2trash  # noqa: F401
@@ -2259,6 +2611,39 @@ def selftest() -> int:
         os.remove(wav)
         out.append(f"decode ok {len(audio)}")
         out.append(f"sherpa {sherpa_onnx.__version__} ctranslate2 {ctranslate2.__version__} av {av.__version__}")
+        if IS_WINDOWS:     # load the capture library, then make and trim a short video with sound
+            sys.modules.setdefault("cv2", type(sys)("cv2"))
+            import windows_capture  # noqa: F401
+            import av as _av
+            with tempfile.TemporaryDirectory() as d:
+                d = Path(d)
+                with wave.open(str(d / "a.wav"), "wb") as w:
+                    w.setnchannels(1)
+                    w.setsampwidth(2)
+                    w.setframerate(E.SR)
+                    w.writeframes((tone * 32000).astype(np.int16).tobytes())
+                with _av.open(str(d / "raw.mp4"), "w", format="mp4") as c:
+                    s = V.add_picture_stream(c, 320, 180, 10, 27)
+                    canvas = V.Canvas({"kind": "screen"}, np.zeros((180, 320, 4), np.uint8), 1920, 1080)
+                    for i in range(20):
+                        f = canvas.frame(np.full((180, 320, 4), i * 10, np.uint8))
+                        f.pts = i
+                        c.mux(s.encode(f))
+                    c.mux(s.encode(None))
+                V.build(d / "raw.mp4", [d / "a.wav"], d / "cut.mp4", 0.5, 2.0)
+                out.append(f"video ok {(d / 'cut.mp4').stat().st_size} bytes, {len(V.list_sources())} sources")
+                # record the main screen for 2 seconds, then throw it away. Only reported, not
+                # required: build servers may have no screen to record.
+                main_screen = next((s for s in V.list_screens() if s["main"]), None)
+                if main_screen:
+                    rec = V.ScreenRecorder(main_screen, d, "small", time.monotonic())
+                    until = time.monotonic() + 20
+                    while not rec.poll() and time.monotonic() < until:
+                        time.sleep(0.1)
+                    time.sleep(2)
+                    rec.stop(time.monotonic(), wait=10)
+                    raw = V.raw_file(d)
+                    out.append(f"screen recorder {rec.state} {rec.text} {raw.stat().st_size if raw else 0} bytes")
         out.append("audio capture " + ("ok" if R.pyaudio is not None or not IS_WINDOWS else "MISSING"))
         out.append("PASS")
         code = 0
@@ -2272,7 +2657,7 @@ def selftest() -> int:
 
 def main():
     import multiprocessing
-    multiprocessing.freeze_support()   # Tableside.exe also runs the background worker
+    multiprocessing.freeze_support()   # the .exe also runs the worker and screen recorder
     E.APP_DATA.mkdir(parents=True, exist_ok=True)
     if "--selftest" in sys.argv:
         sys.exit(selftest())
@@ -2282,7 +2667,8 @@ def main():
         log = open(E.APP_DATA / "tableside.log", "a", encoding="utf-8", buffering=1)
         sys.stdout = sys.stdout if sys.stdout is not None and not getattr(sys, "frozen", False) else log
         sys.stderr = sys.stderr if sys.stderr is not None and not getattr(sys, "frozen", False) else log
-        print(f"--- Tableside started {dt.datetime.now():%Y-%m-%d %H:%M:%S}")
+        print(f"--- {E.APP_NAME} started {dt.datetime.now():%Y-%m-%d %H:%M:%S}")
+    copy_from_audio_app()
     background = "--background" in sys.argv
     if ping_running_copy(show=not background):
         return

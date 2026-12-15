@@ -4,11 +4,11 @@ VSVersionInfo(
   kids=[
     StringFileInfo([StringTable('040904B0', [
       StringStruct('CompanyName', 'Tableside'),
-      StringStruct('FileDescription', 'Tableside meeting notes'),
+      StringStruct('FileDescription', 'Tableside Video meeting notes'),
       StringStruct('FileVersion', '1.0.0'),
-      StringStruct('InternalName', 'Tableside'),
-      StringStruct('OriginalFilename', 'Tableside.exe'),
-      StringStruct('ProductName', 'Tableside'),
+      StringStruct('InternalName', 'Tableside Video'),
+      StringStruct('OriginalFilename', 'Tableside Video.exe'),
+      StringStruct('ProductName', 'Tableside Video'),
       StringStruct('ProductVersion', '1.0.0')])]),
     VarFileInfo([VarStruct('Translation', [1033, 1200])])
   ]

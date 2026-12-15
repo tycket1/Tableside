@@ -1,10 +1,10 @@
 @echo off
 setlocal
 cd /d "%~dp0"
-title Building Tableside
+title Building Tableside Video
 echo.
 echo  ==============================================
-echo    Building the Tableside installer
+echo    Building the Tableside Video installer
 echo    Takes 5-15 minutes the first time.
 echo  ==============================================
 echo.
@@ -45,10 +45,10 @@ if errorlevel 1 goto fail
 
 rem ---- 3. Build Tableside.exe -------------------------------------------------
 echo.
-echo Building Tableside.exe...
+echo Building Tableside Video.exe...
 ".build_env\Scripts\python.exe" -m PyInstaller --noconfirm --clean tableside.spec
 if errorlevel 1 goto fail
-if not exist "dist\Tableside\Tableside.exe" goto fail
+if not exist "dist\Tableside Video\Tableside Video.exe" goto fail
 
 rem ---- 4. Find or install Inno Setup, then build the installer ----------------
 set "ISCC=%ProgramFiles(x86)%\Inno Setup 6\ISCC.exe"
@@ -64,10 +64,10 @@ if exist "%ISCC%" goto have_iscc
 set "ISCC=%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe"
 if exist "%ISCC%" goto have_iscc
 echo.
-echo  Tableside.exe was built in dist\Tableside, but Inno Setup isn't installed,
+echo  Tableside Video.exe was built in dist\Tableside Video, but Inno Setup isn't installed,
 echo  so the single-file installer wasn't made. Install it from https://jrsoftware.org/isdl.php
 echo  and run this again.
-explorer "dist\Tableside"
+explorer "dist\Tableside Video"
 pause
 exit /b 1
 
@@ -77,7 +77,7 @@ if errorlevel 1 goto fail
 
 echo.
 echo  ==============================================
-echo    Done!  dist\TablesideSetup.exe
+echo    Done!  dist\Tableside Video Setup.exe
 echo    Share that one file. Double-click to install.
 echo  ==============================================
 explorer "dist"
