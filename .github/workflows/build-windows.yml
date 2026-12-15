@@ -35,3 +35,29 @@ jobs:
         with:
           name: Tableside Video Setup
           path: dist/Tableside Video Setup.exe
+
+  # Pushing a tag such as video-v1.0.0 also publishes the installer as a public release.
+  release:
+    if: startsWith(github.ref, 'refs/tags/video-v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Tableside Video Setup
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cat > notes.md <<'NOTES'
+          Records video of your screen or one window, with a transcript and notes, for Zoom, Teams or any call on a Windows PC.
+
+          **To install:** download **Tableside.Video.Setup.exe** below and run it. If Windows says "Windows protected your PC", click **More info**, then **Run anyway**. No admin rights needed.
+
+          It installs next to the audio-only Tableside and doesn't change it. Tell people when you're recording them, including video.
+          NOTES
+          gh release create "$GITHUB_REF_NAME" "Tableside Video Setup.exe" \
+            --title "Tableside Video ${GITHUB_REF_NAME#video-v}" --notes-file notes.md

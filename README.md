@@ -8,7 +8,7 @@ It records your screen, speakers and microphone, so no bot joins the call. It wo
 
 ## Download
 
-Go to the **Actions** tab, open the latest **Build Windows installer** run for the `video-recording` branch, and download **Tableside Video Setup** under *Artifacts*. Unzip it and run `Tableside Video Setup.exe`.
+Open the [latest release](https://github.com/tycket1/Tableside/releases/latest), download **Tableside.Video.Setup.exe**, and run it. You don't need a GitHub account.
 
 Windows may say "Windows protected your PC" because the app isn't signed with a paid certificate: click **More info → Run anyway**. No admin rights needed.
 

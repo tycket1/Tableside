@@ -51,7 +51,7 @@ py -3.12 -m venv .venv
 "Build Tableside Video Installer.bat"                    :: produces dist\Tableside Video Setup.exe
 ```
 
-Every push also builds the installer on GitHub Actions (Actions tab, then the latest run, then Artifacts).
+Every push also builds the installer on GitHub Actions (Actions tab, then the latest run, then Artifacts). Artifacts need a GitHub sign-in to download, so coworkers get releases instead: pushing a tag `video-v<version>` publishes a **public** release with the installer. Only do that when the owner asks.
 
 ## Where data lives
 
